@@ -189,8 +189,9 @@ are valid for an otherwise permitted person.
 and Server Action POSTs. Only GET/HEAD for `/healthz`, `/favicon.ico`,
 `/_next/static/*` and `/_next/image` bypass the guard. The explicit allowlist
 lives in `lib/public-routes.ts`; any new public page needs an exact path and a
-stated reason. Do not rewrite public exceptions into protected routes. Static
-assets and optimized images must contain only public data, never secrets.
+stated reason. Do not rewrite public exceptions into protected routes.
+`public/` assets, Next-generated assets and optimized images must contain only
+public data, never secrets. Guarded static files belong in `site/` instead.
 
 The proxy returns fixed bilingual 401/403/503 pages with `Cache-Control:
 no-store`, no identity details and no exception messages. Only deliberate
@@ -202,6 +203,72 @@ The starter page displays a truncated principal and group-grant count.
 `app/actions.ts` stores `user.principal` and `user.displayName ?? null`, never
 an author sent by the browser. Names/emails are labels, not keys; row ownership
 must compare the complete signed principal, not its truncated display.
+
+## Serve a static site
+
+Put the site's build output in **`site/` at the repository root**, then build
+and deploy this template as usual:
+
+```text
+site/
+  index.html
+  assets/style.css
+  guide/index.html
+```
+
+`/` serves `site/index.html`; `/assets/style.css` serves the matching file;
+`/guide` and `/guide/` serve `site/guide/index.html`. Every file requires
+**sign-in and the signed `app:use` permission** by default, including scripts,
+styles, images and downloads. There is no anonymous static-site mode.
+Keep private files out of `public/` and Next's image optimizer.
+
+The Node.js `proxy.ts` serves file responses directly **after `requireUser`**.
+There is no rewrite, internal file route, separate server or runtime dependency.
+The bundled Next.js 16 documentation
+(`node_modules/next/dist/docs/01-app/03-api-reference/03-file-conventions/proxy.md`,
+“Execution order”, “Runtime” and “Producing a response”) specifies Node.js as
+the proxy runtime, direct responses, and proxy execution before filesystem
+routes and rewrites. This also applies to the standalone server.
+
+Precedence is deliberate: `/healthz`, `/favicon.ico`, `/_next/*` and `/api/*`
+(including the namespace roots) always keep their existing handlers. At other
+paths, a matching site file **takes precedence over an app page**, including
+the starter page at `/` when `site/index.html` exists. A missing site file or
+directory index falls through to normal Next routing (and its 404 if no route
+exists). Without `site/`, nothing changes; without `site/index.html`, the
+guarded starter page remains at `/`.
+
+Only GET and HEAD serve files; other methods on a matching file return 405.
+Traversal, absolute filesystem paths, NULs, backslashes and symlinks outside
+`site/` are rejected with 404. Dot-prefixed URL segments (for example
+`/.well-known/security.txt`) fall through to Next routing without reading
+matching site files; dotfiles are never served from `site/`. Percent-encoded
+paths are decoded once; remaining percent signs are rejected, including
+double-encoded traversal.
+The site root must be a directory, not a symlink. Content types use a fixed
+table; unknown extensions use `application/octet-stream`. File responses,
+including deliberate public ones, carry `Cache-Control: private, no-cache`
+and `X-Content-Type-Options: nosniff`.
+
+To make **one path public deliberately**, the app's owner must add that exact
+URL to `publicReadPaths` in `lib/public-routes.ts`, with a reason:
+
+```ts
+  "/notice.html": true, // Owner-approved public notice; contains no private data.
+```
+
+This permits only GET/HEAD for `site/notice.html`. Other files, alternate URLs
+and POSTs remain protected. For a public page's assets, each needed asset path
+must be explicitly approved too. Do not add an extension or directory bypass.
+No public entry is added by the template.
+
+`outputFileTracingIncludes` packages `site/` in `.next/standalone/site/`.
+The Dockerfile's final standalone `COPY` keeps it beside `server.js`, where
+the proxy reads it; do not move it to `public/` or a CDN. Treat this as an
+immutable build artifact, not an upload directory, and never put credentials
+or secrets in it (even hidden files are part of the artifact).
+The template's database **stays provisioned and is unused by static serving**;
+the starter database code and access model are unchanged.
 
 ## Build, deploy and checks
 
@@ -219,6 +286,7 @@ is needed to build.
 ```bash
 npm run typecheck
 npm test
+npm run lint
 npm run test:smoke
 ```
 
@@ -233,6 +301,10 @@ builds and starts the standalone server, then requires `/healthz` = 200.
 connection failure fails CI. Keep local `.env*` configuration out of this
 check. Port 3000 is the default; set `SMOKE_PORT` to an unused local port.
 Startup/requests are bounded and the server is stopped on success or failure.
+The smoke then creates a temporary `site/` fixture, rebuilds, lists its traced
+files in `.next/standalone/site/`, and requires its file and nested-index URLs
+to return **503 with `x-appthrust-access: unavailable`**, never 200. It removes
+only its source fixture on exit and leaves the built artifact for inspection.
 
 Platform startup, liveness and readiness probes use `/healthz`, never `/`.
 Its constant `ok` response proves process health, not authorization or database

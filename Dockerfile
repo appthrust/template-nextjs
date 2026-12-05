@@ -74,6 +74,8 @@ ENV PORT=3000 HOSTNAME=0.0.0.0 NODE_ENV=production
 
 # The image root is the code tree: the Managed Runtime mounts it at
 # /workspace/app and runs node server.js there as UID/GID 1000.
+# Includes the traced site/ tree at /site, next to server.js. Do not copy it
+# into /public: static site responses must come from the guarded proxy.
 COPY --from=builder --chown=1000:1000 /app/.next/standalone/ /
 COPY --from=builder --chown=1000:1000 /app/.next/static /.next/static
 COPY --from=builder --chown=1000:1000 /app/public /public
