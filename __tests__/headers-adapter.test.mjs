@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import test, { after, beforeEach, mock } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { HeadersAdapter } from "next/dist/server/web/spec-extension/adapters/headers.js";
@@ -92,6 +95,18 @@ const { proxy, config } = await import("../proxy.ts");
 const { accessErrorResponse } = await import("../lib/access-response.ts");
 const { createMessage } = await import("../app/actions.ts");
 const { default: Home } = await import("../app/page.tsx");
+const { publicReadPaths } = await import("../lib/public-routes.ts");
+
+async function withSite(t, files) {
+  const directory = await mkdtemp(join(tmpdir(), "template-site-access-"));
+  for (const [path, content] of Object.entries(files)) {
+    const file = join(directory, "site", path);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, content);
+  }
+  const cwd = mock.method(process, "cwd", () => directory);
+  t.after(async () => { cwd.mock.restore(); await rm(directory, { recursive: true, force: true }); });
+}
 
 beforeEach(() => { requestHeaders = adapter({}); queries = []; networkCalls = []; });
 after(() => {
@@ -253,4 +268,64 @@ test("standard model grants use to authenticated people, never access management
     { name: "access-manager", permissions: ["access:manage"] },
   ]);
   assert.deepEqual(model.defaultBindings, [{ role: "app-user", subject: { kind: "Authenticated" } }]);
+});
+
+test("site files use the real signed access check before returning any bytes", async (t) => {
+  await withSite(t, { "index.html": "<h1>Private site</h1>", "dir/index.html": "Nested site" });
+  for (const path of ["/", "/index.html", "/dir", "/dir/"]) {
+    requestHeaders = adapter({});
+    assert.equal((await proxy(request(path))).status, 401, path);
+    requestHeaders = adapter(credentials("access:manage"));
+    assert.equal((await proxy(request(path))).status, 403, path);
+    requestHeaders = adapter(credentials("app:use"));
+    const response = await proxy(request(path));
+    assert.equal(response.status, 200, path);
+    assert.equal(await response.text(), path.startsWith("/dir") ? "Nested site" : "<h1>Private site</h1>");
+    assert.equal(response.headers.get("cache-control"), "private, no-cache");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  }
+  const head = await proxy(request("/index.html", "HEAD"));
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
+  assert.equal((await proxy(request("/index.html", "POST"))).status, 405);
+  assert.deepEqual(queries, []);
+});
+
+test("only a deliberate exact public path serves a site file without sign-in", async (t) => {
+  await withSite(t, { "published.txt": "Deliberately public", "private.txt": "Still private" });
+  publicReadPaths["/published.txt"] = true;
+  t.after(() => { delete publicReadPaths["/published.txt"]; });
+  for (const method of ["GET", "HEAD"]) {
+    const response = await proxy(request("/published.txt", method));
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), method === "GET" ? "Deliberately public" : "");
+    assert.equal(response.headers.get("cache-control"), "private, no-cache");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  }
+  assert.equal((await proxy(request("/published.txt", "POST"))).status, 401);
+  assert.equal((await proxy(request("/private.txt"))).status, 401);
+  assert.equal((await proxy(request("/private.txt?public=/published.txt"))).status, 401);
+  assert.deepEqual(networkCalls, []);
+});
+
+test("health, favicon, Next paths and API handlers take precedence over colliding site files", async (t) => {
+  const files = {
+    healthz: "not the health response", "favicon.ico": "not the icon",
+    "_next/image": "not the optimizer", "_next/static/chunk.js": "not Next's chunk",
+    "api/report.json": "not an API response",
+  };
+  await withSite(t, files);
+  requestHeaders = adapter(credentials("app:use"));
+  for (const path of Object.keys(files)) {
+    assert.equal((await proxy(request(`/${path}`))).headers.get("x-middleware-next"), "1", path);
+  }
+});
+
+test("without a site index the root still serves the guarded starter page", async (t) => {
+  await withSite(t, { "style.css": "body { color: navy; }" });
+  assert.equal((await proxy(request("/"))).status, 401);
+  requestHeaders = adapter(credentials("app:use"));
+  assert.equal((await proxy(request("/"))).headers.get("x-middleware-next"), "1");
+  assert.match(renderToStaticMarkup(await Home()), /Group grants: 1/);
+  assert.equal((await proxy(request("/missing-site-file.txt"))).headers.get("x-middleware-next"), "1");
 });

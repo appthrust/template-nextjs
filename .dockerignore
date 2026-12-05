@@ -135,3 +135,9 @@ AGENTS.md
 *.gemini*
 *.openai*
 *.anthropic*
+
+# Site output belongs to the artifact even when an asset matches a generic
+# exclusion above (for example site/docs/ or a .md download). Never put secrets
+# in site/: hidden files are not served, but the complete tree is packaged.
+!site/
+!site/**
