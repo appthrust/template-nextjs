@@ -9,9 +9,11 @@ export async function proxy(request: NextRequest) {
   }
   try {
     await requireUser();
-    return NextResponse.next();
+    const next = NextResponse.next();
+    next.headers.set("Cache-Control", "private, no-store");
+    return next;
   } catch (error) {
-    return accessErrorResponse(error);
+    return accessErrorResponse(error, request);
   }
 }
 

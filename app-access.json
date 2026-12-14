@@ -23,12 +23,5 @@
       ]
     }
   ],
-  "defaultBindings": [
-    {
-      "role": "app-user",
-      "subject": {
-        "kind": "Authenticated"
-      }
-    }
-  ]
+  "defaultBindings": []
 }

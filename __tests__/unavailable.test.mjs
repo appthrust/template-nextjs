@@ -16,6 +16,11 @@ test("missing platform configuration fails closed without throwing at module imp
   for (const path of ["/", "/route-added-without-a-guard", "/api/new-route"]) {
     const response = await proxy(new NextRequest(`http://localhost${path}`));
     assert.equal(response.status, 503);
+    if (path.startsWith("/api/")) {
+      assert.deepEqual(await response.json(), { error: "unavailable" });
+      assert.match(response.headers.get("cache-control"), /no-store/);
+      continue;
+    }
     assert.equal(response.headers.get("x-appthrust-access"), "unavailable");
     assert.equal(response.headers.get("cache-control"), "no-store");
     assert.match(await response.text(), /App access is unavailable/);

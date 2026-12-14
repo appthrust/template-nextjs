@@ -12,7 +12,7 @@
     "test:smoke": "bash scripts/smoke.sh"
   },
   "dependencies": {
-    "@appthrust/app-access": "^0.3.1",
+    "@appthrust/app-access": "0.4.0",
     "next": "16.2.6",
     "pg": "^8.16.3",
     "react": "19.2.4",
