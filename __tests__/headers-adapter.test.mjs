@@ -13,6 +13,8 @@ const connection = {
   PLATFORM_ACCESS_ISSUER: "https://platform.example.test/access",
   PLATFORM_PROJECT_ID: "pj-test",
   PLATFORM_APPLICATION: "template",
+  PLATFORM_APPLICATION_URL: "https://app.example.test",
+  PLATFORM_DASHBOARD_URL: "https://dashboard.example.test",
   DATABASE_URL: "postgresql://test:test@localhost/test",
 };
 const previousEnv = Object.fromEntries(Object.keys(connection).map((key) => [key, process.env[key]]));
@@ -37,6 +39,7 @@ function credentials(scope, options = {}) {
   const subject = `person-${++serial}`;
   const token = `${encode({ alg: "RS256" })}.${encode({
     sub: subject, iss: "https://identity.example.test", azp: "template-client",
+    exp: Math.floor(Date.now() / 1000) + 300,
   })}.fixture`;
   fixtures.set(`Bearer ${token}`, { scope, subject, ...options });
   return { authorization: `Bearer ${token}` };
@@ -130,7 +133,7 @@ test("requireUser passes the real HeadersAdapter directly to the published SDK",
   assert.equal(user.displayName, undefined);
   assert.equal(user.groupGrants.length, 1);
   assert.equal(user.groupGrants[0].group, group);
-  assert.ok(user.groupGrants[0].permissions.has("app:use"));
+  assert.ok(user.groupGrants[0].permissions.includes("app:use"));
   assert.equal(user.can("app:use"), true);
   assert.equal(user.can("access:manage"), false);
   assert.equal("subject" in user, false);
@@ -245,12 +248,29 @@ test("starter page displays the truncated principal and signed group grant count
   assert.match(html, /Name unavailable/);
 });
 
-test("standard model grants use to authenticated people, never access management by default", () => {
+test("only an app-use document denial offers the registered request target", async () => {
+  requestHeaders = adapter({
+    ...credentials(""),
+    "sec-fetch-mode": "navigate",
+    "sec-fetch-dest": "document",
+    accept: "text/html",
+    "x-forwarded-host": "wrong.example.test",
+  });
+  const document = await proxy(request());
+  assert.equal(document.status, 403);
+  assert.ok((await document.text()).includes("https://dashboard.example.test/application-access/request?target=https%3A%2F%2Fapp.example.test"));
+  const api = await proxy(request("/api/messages"));
+  assert.equal(api.status, 403);
+  assert.deepEqual(await api.json(), { error: "forbidden" });
+  assert.deepEqual(queries, []);
+});
+
+test("access declarations do not request an all-users grant", () => {
   const model = JSON.parse(readFileSync(new URL("app-access.json", root), "utf8"));
   assert.deepEqual(model.permissions.map(({ name }) => name), ["app:use", "access:manage"]);
   assert.deepEqual(model.roles, [
     { name: "app-user", permissions: ["app:use"] },
     { name: "access-manager", permissions: ["access:manage"] },
   ]);
-  assert.deepEqual(model.defaultBindings, [{ role: "app-user", subject: { kind: "Authenticated" } }]);
+  assert.deepEqual(model.defaultBindings, []);
 });

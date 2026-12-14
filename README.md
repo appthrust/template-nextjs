@@ -2,7 +2,7 @@
 
 A signed-in starter with default-deny access and managed PostgreSQL. Platform
 authenticates the person; this app authorizes with signed facts from
-`@appthrust/app-access` **0.3.1**. No hand-written token verifier or fallback user.
+`@appthrust/app-access` **0.4.0**. No hand-written token verifier or fallback user.
 
 The code-only Docker image runs on AppThrust Managed Runtime `nodejs-24`,
 which launches `node server.js` in `/workspace/app` as UID/GID 1000 with a writable
@@ -36,6 +36,12 @@ PLATFORM_ACCESS_ISSUER=https://your-platform-access-issuer
 PLATFORM_PROJECT_ID=your-project-resource-id
 PLATFORM_APPLICATION=your-application-resource-name
 ```
+
+For a managed application, the platform connection also supplies
+`PLATFORM_APPLICATION_URL` and `PLATFORM_DASHBOARD_URL`. A signed-in user
+without `app:use` can follow the link on a denied document to check whether
+they can request access. API denials stay JSON. Never infer either URL from
+a request header.
 
 Use the actual generated values, not a display name or component name.
 Restart `npm run dev` after changing them: the SDK client (or configuration
@@ -107,7 +113,7 @@ override. A half-configured app stays closed with 503.
 
 | Permission | Role | Default assignment |
 | --- | --- | --- |
-| `app:use` | `app-user` | `Authenticated` (Everyone signed in) |
+| `app:use` | `app-user` | No template grant; verify the effective Platform sharing policy |
 | `access:manage` | `access-manager` | None; assign explicitly |
 
 Declaring requires `project.write`. Acceptance and current Dashboard binding

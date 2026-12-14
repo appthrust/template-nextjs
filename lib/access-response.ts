@@ -1,7 +1,16 @@
-import { Forbidden, Unauthenticated, Unavailable } from "@appthrust/app-access";
+import { Forbidden, Unauthenticated, Unavailable, toResponse } from "@appthrust/app-access";
 
 /** Render only fixed public copy, never exception messages or identity details. */
-export function accessErrorResponse(error: unknown): Response {
+export function accessErrorResponse(error: unknown, request?: Request): Response {
+  if (request) {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === "/api" || pathname.startsWith("/api/")) return toResponse(error, request);
+    if (error instanceof Forbidden) {
+      const response = toResponse(error, request);
+      if (request.headers.get("sec-fetch-dest") !== "document" ||
+          response.headers.get("content-type")?.startsWith("text/html")) return response;
+    }
+  }
   let status: number;
   let japanese: string;
   let english: string;
