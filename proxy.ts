@@ -8,7 +8,7 @@ export async function proxy(request: NextRequest) {
     return NextResponse.next();
   }
   try {
-    await requireUser();
+    await requireUser(request.nextUrl.pathname === "/api/messages/count" ? "messages:count" : undefined);
     const next = NextResponse.next();
     next.headers.set("Cache-Control", "private, no-store");
     return next;

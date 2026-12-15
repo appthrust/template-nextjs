@@ -6,18 +6,22 @@ import {
   type AppAccessClient,
 } from "@appthrust/app-access";
 
-let client: AppAccessClient | Unavailable | undefined;
+// Only local configuration errors should render the connection setup page.
+export class PlatformConfigurationError extends Unavailable {}
+
+let client: AppAccessClient | PlatformConfigurationError | undefined;
 
 function appAccess(): AppAccessClient {
   if (!client) {
     try {
       client = fromEnv("PLATFORM");
-    } catch {
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
       // Cache configuration failure too; changing connection env requires a restart.
-      client = new Unavailable();
+      client = new PlatformConfigurationError();
     }
   }
-  if (client instanceof Unavailable) throw client;
+  if (client instanceof PlatformConfigurationError) throw client;
   return client;
 }
 

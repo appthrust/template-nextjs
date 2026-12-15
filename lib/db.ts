@@ -101,6 +101,16 @@ export async function loadDemoMessages(): Promise<DemoDatabaseState> {
   }
 }
 
+export async function countDemoMessages(): Promise<number | null> {
+  const client = getPool();
+  if (!client) return null;
+
+  const result = await client.query<{ count: string }>(
+    "SELECT COUNT(*) FROM appthrust_demo_messages",
+  );
+  return Number(result.rows[0].count);
+}
+
 export async function insertDemoMessage(
   body: string,
   authorPrincipal: string,

@@ -1,12 +1,13 @@
 {
   "permissions": [
     {
-      "name": "app:use",
-      "description": "Use this application / アプリを利用する"
+      "name": "app:use"
     },
     {
-      "name": "access:manage",
-      "description": "Manage app access / アプリの共有を管理する"
+      "name": "access:manage"
+    },
+    {
+      "name": "messages:count"
     }
   ],
   "roles": [
@@ -20,6 +21,12 @@
       "name": "access-manager",
       "permissions": [
         "access:manage"
+      ]
+    },
+    {
+      "name": "message-auditor",
+      "permissions": [
+        "messages:count"
       ]
     }
   ],

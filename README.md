@@ -115,6 +115,7 @@ override. A half-configured app stays closed with 503.
 | --- | --- | --- |
 | `app:use` | `app-user` | No template grant; verify the effective Platform sharing policy |
 | `access:manage` | `access-manager` | None; assign explicitly |
+| `messages:count` | `message-auditor` | None; assign explicitly alongside `app-user` to allow counting |
 
 Declaring requires `project.write`. Acceptance and current Dashboard binding
 administration require a **`project.manage` holder**. That caller's PUT accepts
@@ -139,18 +140,19 @@ platform_api --request PUT --header 'Content-Type: application/json' \
 ```
 
 In Dashboard: **app → Access → Roles → accept** as a `project.manage` holder
-if pending. Then **Who can do what → Everyone signed in → app-user**: verify
-the default binding (add it if missing), and explicitly assign
-`access-manager` only to the intended people/groups. This role is declared for
-app-side sharing controls; it does not replace today's `project.manage`
-requirement on the Platform management API.
+if pending. Under **Who can do what**, check the effective sharing policy and
+assign `app-user` only to the intended people or groups. The template requests
+no default bindings. Assign `message-auditor` separately to people who need the
+total message count. Neither that role nor `access-manager` grants `app:use`.
+`access-manager` is for app-side sharing controls; it does not replace the
+`project.manage` requirement on the Platform management API.
 
 Read back after acceptance and reconciliation:
 
 ```bash
 platform_api "$ACCESS_URL" |
   jq '{declared, pending, bindings, snapshot}'
-# Required: declared=true, pending=false; app-user bound to Authenticated.
+# Required: declared=true, pending=false; only the intended bindings.
 # If pending, re-run this GET after reconciliation; do not treat the PUT as readiness.
 unset PLATFORM_TOKEN
 unset -f platform_api
@@ -159,18 +161,16 @@ unset -f platform_api
 Keep this single model when adding business permissions: add permissions and
 roles to `app-access.json`, PUT it again and accept the new model. Permission
 and role names are append-only. Check additional permissions with
-`await requireUser("messages:write")` or `user.can(...)`, never role labels.
+`await requireUser("messages:count")` or `user.can(...)`, never role labels.
 Role-binding changes normally take effect within about a minute without a
 rebuild; first activation can require signing in again.
 
-### Current share-scope limitation
+### Sign-in and sharing
 
-On **company** publishes, the gateway forwards `Authorization`. On today's
-**group/private** publishes, external authorization strips both `Authorization`
-and `Cookie` until the per-app edge cutover. Those requests receive a clear
-401 “not available yet” page: the app cannot see who you are yet.
-A public publish supplies no verified person either. Do not widen sharing,
-invent a login or use a fallback identity to work around this limitation.
+The publish must forward a valid bearer for this application. A publish that
+strips `Authorization` returns 401 from a configured app, even if the visitor
+signed in at the gateway. A public publish supplies no verified person either.
+Do not widen sharing, invent a login or use a fallback identity.
 
 ## Application code contract
 
@@ -184,7 +184,7 @@ user.can("access:manage");        // signed permission check
 user.displayName;                // undefined: platform does not deliver names yet
 ```
 
-It calls `getAppAccess(await headers())` directly. Version 0.3.1 supports the
+It calls the SDK client's `requireUser(await headers())` directly with the
 real Next.js `HeadersAdapter`; no adapter workaround is needed. Missing
 configuration throws `Unavailable`, missing/invalid credentials throw
 `Unauthenticated`, insufficient signed permissions throw `Forbidden`.
@@ -198,9 +198,18 @@ lives in `lib/public-routes.ts`; any new public page needs an exact path and a
 stated reason. Do not rewrite public exceptions into protected routes. Static
 assets and optimized images must contain only public data, never secrets.
 
-The proxy returns fixed bilingual 401/403/503 pages with `Cache-Control:
-no-store`, no identity details and no exception messages. Only deliberate
-access-unavailable 503 responses carry `x-appthrust-access: unavailable`.
+With the connection configured, the SDK returns uncached JSON for missing or
+invalid credentials (401), insufficient permissions (403) and unavailable
+authority (503). Only a verified `app:use` denial on a browser document can
+show a trusted Dashboard request link instead. The bilingual 503 page and
+`x-appthrust-access: unavailable` marker are for a missing or invalid platform
+connection, never a failed exchange. API errors always stay JSON.
+
+`GET /api/messages/count` requires both `app:use` and `messages:count`.
+It returns the total across all rows, not just the recent messages on `/`:
+`{"count":37,"database":"ready"}`. Without `DATABASE_URL` it returns
+`{"count":null,"database":"unconfigured"}` rather than reporting zero.
+Both responses are private and uncached. Neither includes message content.
 
 Also call `requireUser` before each protected read/write inside pages, Route
 Handlers and actions; the guard is not a substitute for operation/row checks.
@@ -230,14 +239,14 @@ npm run test:smoke
 
 These gates run before image publication. Unit tests exercise the real helper,
 real HeadersAdapter and SDK with signed fixtures, including forged-header
-rejection, default-deny routes and author persistence.
+rejection, default-deny routes, both count permissions and author persistence.
 
 The smoke unsets `PLATFORM_*`, `APP_ACCESS_*`, `APTH_*` and `DATABASE_URL`,
-builds and starts the standalone server, then requires `/healthz` = 200.
-`/` must be 200/3xx/401/403, or **503 with
-`x-appthrust-access: unavailable`**. An unmarked 503, any 500/502/504 or
-connection failure fails CI. Keep local `.env*` configuration out of this
-check. Port 3000 is the default; set `SMOKE_PORT` to an unused local port.
+builds and starts the standalone server, then checks `/healthz` = 200 and the
+public `/favicon.ico`. `/` must return **503 with
+`x-appthrust-access: unavailable`** and `/api/messages/count` must return
+the uncached SDK 503 JSON. Keep local `.env*` configuration out of this check.
+Port 3000 is the default; set `SMOKE_PORT` to an unused local port.
 Startup/requests are bounded and the server is stopped on success or failure.
 
 Platform startup, liveness and readiness probes use `/healthz`, never `/`.

@@ -21,6 +21,12 @@ const previousEnv = Object.fromEntries(Object.keys(connection).map((key) => [key
 Object.assign(process.env, connection);
 const principal = `u_${"a".repeat(43)}`;
 const group = `g_${"b".repeat(43)}`;
+const countPath = "/api/messages/count";
+const navigation = {
+  "sec-fetch-mode": "navigate",
+  "sec-fetch-dest": "document",
+  accept: "text/html",
+};
 const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 const otherKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 const jwk = { ...key.publicKey.export({ format: "jwk" }), kid: "test-key", alg: "ES256", use: "sig" };
@@ -76,8 +82,8 @@ mock.method(globalThis, "fetch", async (url, init) => {
     audience: "template-client", project: connection.PLATFORM_PROJECT_ID,
     application: connection.PLATFORM_APPLICATION, applicationUID: "application-uid",
     // Deliberately untrusted metadata: it must never elevate signed permissions.
-    roles: ["access-manager"], scopes: ["app:use", "access:manage"],
-    access: { declared: true, accepted: true },
+    roles: ["access-manager", "message-auditor"], scopes: ["app:use", "access:manage", "messages:count"],
+    access: { declared: true, accepted: fixture.accepted ?? true },
   });
 });
 
@@ -86,6 +92,9 @@ mock.module("next/cache.js", { namedExports: { revalidatePath() {} } });
 mock.module("pg", { namedExports: { Pool: class {
   async query(sql, params) {
     queries.push({ sql, params });
+    if (/^SELECT COUNT\(\*\) FROM appthrust_demo_messages$/i.test(sql.trim())) {
+      return { rows: [{ count: "37" }] }; // PostgreSQL returns bigint as text.
+    }
     return { rows: [] };
   }
 } } });
@@ -94,6 +103,7 @@ const { requireUser } = await import("../lib/app-access.ts");
 const { proxy, config } = await import("../proxy.ts");
 const { accessErrorResponse } = await import("../lib/access-response.ts");
 const { createMessage } = await import("../app/actions.ts");
+const { GET: messageCount } = await import("../app/api/messages/count/route.ts");
 const { default: Home } = await import("../app/page.tsx");
 
 beforeEach(() => { requestHeaders = adapter({}); queries = []; networkCalls = []; });
@@ -115,6 +125,13 @@ function forgedHeaders() {
 }
 function request(path = "/", method = "GET") {
   return new NextRequest(`https://app.example.test${path}`, { method, headers: requestHeaders });
+}
+async function assertAccessError(response, status, code) {
+  assert.equal(response.status, status);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("content-type"), "application/json");
+  assert.equal(response.headers.get("x-appthrust-access"), null);
+  assert.equal(await response.text(), JSON.stringify({ error: code }));
 }
 function form() {
   const data = new FormData();
@@ -154,8 +171,8 @@ test("forged headers and cookies cannot identify a person or reach the database"
   await assert.rejects(requireUser(), Unauthenticated);
   await assert.rejects(createMessage(form()), Unauthenticated);
   await assert.rejects(Home(), Unauthenticated);
-  const response = await proxy(request());
-  assert.equal(response.status, 401);
+  await assertAccessError(await proxy(request()), 401, "unauthenticated");
+  await assertAccessError(await messageCount(), 401, "unauthenticated");
   assert.deepEqual(queries, []);
   assert.deepEqual(networkCalls, []);
 });
@@ -172,13 +189,13 @@ test("signed permissions, not forged headers or unsigned roles/scopes, decide ac
 test("all routes, including new routes and Server Action POSTs, are guarded", async () => {
   assert.equal(config.matcher, "/:path*");
   for (const path of ["/", "/new-page", "/api/new-route", "/report.csv", "/healthz/child", "/_next/image/child"]) {
-    assert.equal((await proxy(request(path))).status, 401, path);
+    await assertAccessError(await proxy(request(path)), 401, "unauthenticated");
   }
   for (const path of ["/", "/healthz", "/favicon.ico", "/_next/image", "/_next/static/example.js"]) {
-    assert.equal((await proxy(request(path, "POST"))).status, 401, path);
+    await assertAccessError(await proxy(request(path, "POST")), 401, "unauthenticated");
   }
   requestHeaders = adapter(credentials(""));
-  assert.equal((await proxy(request("/new-page"))).status, 403);
+  await assertAccessError(await proxy(request("/new-page")), 403, "forbidden");
   await assert.rejects(createMessage(form()), Forbidden);
   await assert.rejects(Home(), Forbidden);
   assert.deepEqual(queries, []);
@@ -197,38 +214,62 @@ test("only explicit public GET/HEAD paths bypass access", async () => {
 
 test("unverifiable assertions and failed exchanges deny proxy, page and writes", async () => {
   for (const options of [{ invalidSignature: true }, { missingPrincipal: true }, { missingGrants: true }, { status: 503 }]) {
-    requestHeaders = adapter(credentials("app:use", options));
+    requestHeaders = adapter({ ...credentials("app:use messages:count", options), ...navigation });
     await assert.rejects(requireUser(), Unavailable);
     await assert.rejects(Home(), Unavailable);
     await assert.rejects(createMessage(form()), Unavailable);
-    const response = await proxy(request());
-    assert.equal(response.status, 503);
-    assert.equal(response.headers.get("x-appthrust-access"), "unavailable");
+    await assertAccessError(await proxy(request()), 503, "unavailable");
+    await assertAccessError(await proxy(request(countPath)), 503, "unavailable");
+    await assertAccessError(await messageCount(), 503, "unavailable");
   }
   assert.deepEqual(queries, []);
 });
 
 test("malformed and rejected bearers are unauthenticated, not server crashes", async () => {
-  for (const values of [{ authorization: "Bearer invalid" }, credentials("app:use", { status: 401 })]) {
-    requestHeaders = adapter(values);
-    assert.equal((await proxy(request())).status, 401);
+  for (const values of [{}, { authorization: "Bearer invalid" }, credentials("app:use", { status: 401 })]) {
+    requestHeaders = adapter({ ...values, ...navigation });
+    await assertAccessError(await proxy(request()), 401, "unauthenticated");
+    await assertAccessError(await proxy(request(countPath)), 401, "unauthenticated");
   }
 });
 
-test("access error pages are bilingual, uncached and contain no identity or upstream details", async () => {
-  for (const [error, status] of [[new Unauthenticated(), 401], [new Forbidden(), 403], [new Unavailable("private upstream stack"), 503]]) {
-    const response = accessErrorResponse(error);
-    assert.equal(response.status, status);
-    assert.equal(response.headers.get("cache-control"), "no-store");
-    assert.equal(response.headers.get("x-appthrust-access"), status === 503 ? "unavailable" : null);
-    const body = await response.text();
-    assert.match(body, /lang="ja"/);
-    assert.match(body, /lang="en"/);
-    assert.doesNotMatch(body, /private upstream stack|forged-identity|u_aaaa/);
-    if (status === 401) assert.match(body, /group\/private publishes the app cannot see who you are yet/);
-  }
+test("unrelated errors are not disguised as access failures", () => {
   const bug = new Error("unrelated application bug");
-  assert.throws(() => accessErrorResponse(bug), (error) => error === bug);
+  for (const path of ["/", countPath]) {
+    assert.throws(() => accessErrorResponse(bug, request(path)), (error) => error === bug);
+  }
+});
+
+test("neither app use nor the count grant alone permits a count, even with unsigned roles", async () => {
+  for (const scope of ["app:use", "messages:count"]) {
+    requestHeaders = adapter({ ...credentials(scope, { grants: [] }), ...navigation });
+    await assertAccessError(await proxy(request(countPath)), 403, "forbidden");
+    // The handler must remain safe even when called without the proxy.
+    await assertAccessError(await messageCount(), 403, "forbidden");
+    assert.deepEqual(queries, []);
+  }
+});
+
+test("both signed grants return only the total, not recent rows or authors", async () => {
+  requestHeaders = adapter(credentials("app:use messages:count"));
+  assert.equal((await proxy(request(countPath))).headers.get("x-middleware-next"), "1");
+  assert.deepEqual(queries, []);
+  const response = await messageCount();
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await response.json(), { count: 37, database: "ready" });
+  assert.equal(queries.length, 1);
+});
+
+test("an authorized count without a database does not report a false zero", async (t) => {
+  delete process.env.DATABASE_URL;
+  t.after(() => { process.env.DATABASE_URL = connection.DATABASE_URL; });
+  requestHeaders = adapter(credentials("app:use messages:count"));
+  const response = await messageCount();
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await response.json(), { count: null, database: "unconfigured" });
+  assert.deepEqual(queries, []);
 });
 
 test("server action stores only the verified principal and a nullable name snapshot", async () => {
@@ -249,28 +290,38 @@ test("starter page displays the truncated principal and signed group grant count
 });
 
 test("only an app-use document denial offers the registered request target", async () => {
-  requestHeaders = adapter({
-    ...credentials(""),
-    "sec-fetch-mode": "navigate",
-    "sec-fetch-dest": "document",
-    accept: "text/html",
-    "x-forwarded-host": "wrong.example.test",
-  });
+  const denied = { ...credentials("", { grants: [] }), ...navigation, "x-forwarded-host": "wrong.example.test" };
+  requestHeaders = adapter(denied);
   const document = await proxy(request());
   assert.equal(document.status, 403);
-  assert.ok((await document.text()).includes("https://dashboard.example.test/application-access/request?target=https%3A%2F%2Fapp.example.test"));
-  const api = await proxy(request("/api/messages"));
-  assert.equal(api.status, 403);
-  assert.deepEqual(await api.json(), { error: "forbidden" });
+  assert.equal(document.headers.get("cache-control"), "private, no-store");
+  const html = await document.text();
+  assert.ok(html.includes("https://dashboard.example.test/application-access/request?target=https%3A%2F%2Fapp.example.test"));
+  assert.doesNotMatch(html, /wrong\.example\.test|u_aaaa|person-/);
+  await assertAccessError(await proxy(request("/api/messages")), 403, "forbidden");
+  await assertAccessError(await proxy(request("/?_rsc=1")), 403, "forbidden");
+  await assertAccessError(await proxy(request("/", "POST")), 403, "forbidden");
+  const head = await proxy(request("/", "HEAD"));
+  assert.equal(head.status, 403);
+  assert.equal(head.headers.get("cache-control"), "no-store");
+  requestHeaders = adapter({ ...denied, rsc: "1" });
+  await assertAccessError(await proxy(request()), 403, "forbidden");
+  requestHeaders = adapter({ ...credentials("", { accepted: false, grants: [] }), ...navigation });
+  await assertAccessError(await proxy(request()), 403, "forbidden");
   assert.deepEqual(queries, []);
 });
 
 test("access declarations do not request an all-users grant", () => {
   const model = JSON.parse(readFileSync(new URL("app-access.json", root), "utf8"));
-  assert.deepEqual(model.permissions.map(({ name }) => name), ["app:use", "access:manage"]);
+  assert.deepEqual(model.permissions, [
+    { name: "app:use" },
+    { name: "access:manage" },
+    { name: "messages:count" },
+  ]);
   assert.deepEqual(model.roles, [
     { name: "app-user", permissions: ["app:use"] },
     { name: "access-manager", permissions: ["access:manage"] },
+    { name: "message-auditor", permissions: ["messages:count"] },
   ]);
   assert.deepEqual(model.defaultBindings, []);
 });

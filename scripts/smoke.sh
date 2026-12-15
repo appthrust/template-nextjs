@@ -10,6 +10,8 @@ done < <(compgen -e)
 export NEXT_TELEMETRY_DISABLED=1
 
 npm run build
+# Standalone output omits public assets; the image copies them beside server.js.
+cp -R public .next/standalone/
 
 port="${SMOKE_PORT:-3000}"
 server_log=$(mktemp)
@@ -62,20 +64,24 @@ if [[ "$health_status" != 200 ]]; then
   exit 1
 fi
 
-# Do not follow redirects: an unauthenticated app may redirect or return 401.
+curl --fail --silent --show-error --connect-timeout 2 --max-time 10 \
+  "http://127.0.0.1:$port/favicon.ico" | cmp - public/favicon.ico
+
+# No connection: only the deliberate, marked unavailable page is expected.
 root_status=$(curl --silent --show-error --output /dev/null --dump-header "$response_headers" --write-out '%{http_code}' \
   --connect-timeout 2 --max-time 10 "http://127.0.0.1:$port/")
 echo "GET / -> $root_status"
-case "$root_status" in
-  200|3[0-9][0-9]|401|403) ;;
-  503)
-    if ! grep -Eiq '^x-appthrust-access:[[:space:]]*unavailable[[:space:]]*$' "$response_headers"; then
-      echo "GET / returned 503 without the deliberate app-access unavailable marker." >&2
-      exit 1
-    fi
-    ;;
-  *)
-    echo "Expected GET / to return 200/3xx/401/403, or a marked app-access 503." >&2
-    exit 1
-    ;;
-esac
+if [[ "$root_status" != 503 ]] ||
+   ! grep -Eiq '^x-appthrust-access:[[:space:]]*unavailable[[:space:]]*$' "$response_headers"; then
+  echo "Expected GET / to return a marked app-access 503." >&2
+  exit 1
+fi
+
+count_response=$(curl --silent --show-error --dump-header "$response_headers" \
+  --connect-timeout 2 --max-time 10 "http://127.0.0.1:$port/api/messages/count")
+if ! grep -Eq '^HTTP/[^ ]+ 503 ' "$response_headers" ||
+   ! grep -Eiq '^cache-control:.*no-store' "$response_headers" ||
+   [[ "$count_response" != '{"error":"unavailable"}' ]]; then
+  echo "Expected GET /api/messages/count to return an uncached SDK 503." >&2
+  exit 1
+fi
